@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Stickman Masa Tenisi - Tab ile Sekmeli Oynanış</title>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.55.2/dist/phaser.min.js"></script>
+  <style>
+    html, body {
+      margin: 0; padding: 0; height: 100%; background: #444; display: flex; justify-content: center; align-items: center;
+      font-family: Arial, sans-serif;
+    }
+    #game-container {
+      width: 900px; height: 600px; border: 3px solid rgb(255, 255, 255); background: #e1fa02; position: relative;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container"></div>
+
+<script>
+/*
+  Kurallar (özet):
+  - Her vuruş: vurana göre top karşı tarafın MASASINA vuracak, oradan sekecek, sonra RAKİBİN KOLUNA gidecek.
+  - Eğer kol hit olmadan önce MASA'ya çarpmadıysa (yani masa sekmeden doğrudan kola gelirse) -> hata, puan diğerine.
+  - Tab tuşuna basmazsan (çarpışma anında) rakip puan alır.
+  - AI dikey hareket yapmaz; sabit pozisyonda durur.
+  - Kadın karakterin kafasındaki küçük çiçek korunmuştur.
+*/
+
+let chosenCharacter = 'female'; // senin gönderdiğin son koda uyumlu
+
+const WIDTH = 900, HEIGHT = 600;
+
+class GameScene extends Phaser.Scene {
+  constructor() { super('GameScene'); }
+
+  preload() {
+    // şimdilik dış kaynak yok
+  }
+
+  create() {
+    // Klavye Tab önlenmesi (tarayıcı focus kaymasını engelle)
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') e.preventDefault();
+    });
+
+    // Masa, file
+    this.cameras.main.setBackgroundColor(0xe1fa02);
+    this.tableTop = this.add.rectangle(450, 300, 300, 30, 0x003366).setOrigin(0.5);
+    this.net = this.add.rectangle(450, 285, 6, 60, 0xffffff).setOrigin(0.5);
+
+    // Değişkenler - pozisyonlar
+    this.playerX = 280; this.playerY = 300;
+    this.aiX = 620;     this.aiY = 300; // AI sabit, aynı hizada
+
+    // Top
+    this.ball = this.add.circle(450, 360, 10, 0xff0000); // biraz yukarıdan başlatıyoruz
+    this.physics.add.existing(this.ball);
+    this.ball.body.setCollideWorldBounds(false);
+    this.ballRadius = 10;
+
+    // Hitbox yarıçapları
+    this.playerArmRadius = 30;
+    this.aiArmRadius = 30;
+
+    // Skorlar
+    this.playerScore = 0;
+    this.aiScore = 0;
+    this.playerText = this.add.text(150, 50, 'Sen: 0', { fontSize: '32px', fill: '#000' });
+    this.aiText = this.add.text(600, 50, 'Rakip: 0', { fontSize: '32px', fill: '#000' });
+
+    // Grafiklar stickman
+    this.graphics = this.add.graphics();
+
+    // Oyun durum bayrakları
+    this.hasBouncedLeft = false;
+    this.hasBouncedRight = false;
+    this.lastHitter = null; // 'player' veya 'ai'
+    this.hitCooldown = false; // çift çarpma engelle
+    this.playerArmUp = false;
+    this.aiArmUp = false;
+
+    // Tab tuş objesi
+    this.tabKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
+
+    // Başlangıç servisini player yap (isteğe göre değiştirilebilir)
+    this.serveBy = 'player';
+    this.time.delayedCall(300, () => this.startServe(this.serveBy));
+
+    // Yapay zekâ isabet yüzdesi
+    this.aiSkill = 0.75;
+
+    // Yardımcı: bounding box için masa
+    this.tableX1 = 330; this.tableX2 = 570; this.tableY1 = 285; this.tableY2 = 315;
+    this.leftTableX2 = 450; // net x =450, left table = 330..450
+    this.rightTableX1 = 450; // right = 450..570
+  }
+
+  update() {
+    const bx = this.ball.x, by = this.ball.y;
+
+    const playerArmX = this.playerX - 20, playerArmY = this.playerY - 20;
+    const aiArmX = this.aiX + 20, aiArmY = this.aiY - 20;
+
+    if (Phaser.Input.Keyboard.JustDown(this.tabKey)) {
+      this.playerArmUp = true;
+     this.time.delayedCall(220, () => { this.playerArmUp = false; });
+
+      if (!this.hitCooldown && this.lastHitter === 'ai' && this.hasBouncedLeft && this.circleIntersects(bx, by, this.ballRadius, playerArmX, playerArmY, this.playerArmRadius)) {
+        this.playerHit();
+        return;
+      }
+    }
+
+    if (!this.hasBouncedLeft && this.lastHitter === 'ai' && this.isBallOnLeftTable()) {
+      this.hasBouncedLeft = true;
+      this.ball.body.setVelocityY(-Math.abs(this.ball.body.velocity.y) * 0.85);
+      this.ball.body.setVelocityX(this.ball.body.velocity.x * 0.95);
+    }
+    if (!this.hasBouncedRight && this.lastHitter === 'player' && this.isBallOnRightTable()) {
+      this.hasBouncedRight = true;
+      this.ball.body.setVelocityY(-Math.abs(this.ball.body.velocity.y) * 0.85);
+      this.ball.body.setVelocityX(this.ball.body.velocity.x * 0.95);
+    }
+
+    // Top player's kol bölgesine geldiğinde ve tab tuşuna basılmazsa AI puan alır
+    if (!this.hitCooldown && this.lastHitter === 'ai' && this.hasBouncedLeft && this.circleIntersects(bx, by, this.ballRadius, playerArmX, playerArmY, this.playerArmRadius)) {
+      if (!this.tabKey.isDown) {
+        this.awardPoint('ai');
+        return;
+      }
+    }
+
+    // AI koluna top geldiğinde
+    if (!this.hitCooldown && this.lastHitter === 'player' && this.hasBouncedRight && this.circleIntersects(bx, by, this.ballRadius, aiArmX, aiArmY, this.aiArmRadius)) {
+      this.aiAttemptHit();
+      return;
+    }
+
+    if (this.ball.x < -20) {
+      this.awardPoint('player'); return;
+    }
+    if (this.ball.x > WIDTH + 20) {
+      this.awardPoint('ai'); return;
+    }
+
+    this.drawStickmen();
+  }
+
+  playerHit() {
+    if (this.hitCooldown) return;
+    this.hitCooldown = true;
+    this.lastHitter = 'player';
+    const vx = Phaser.Math.Between(500, 260);
+    const vy = Phaser.Math.Between(50, 110);
+    this.ball.body.setVelocity(vx, vy);
+    this.hasBouncedRight = false;
+    this.hasBouncedLeft = false;
+    this.time.delayedCall(300, () => { this.hitCooldown = false; });
+    this.playerArmUp = true;
+    this.time.delayedCall(250, () => { this.playerArmUp = false; });
+  }
+
+  aiHit() {
+    if (this.hitCooldown) return;
+    this.hitCooldown = true;
+    this.lastHitter = 'ai';
+    const vx = Phaser.Math.Between(-500, -260);
+    const vy = Phaser.Math.Between(50, 110);
+    this.ball.body.setVelocity(vx, vy);
+    this.hasBouncedLeft = false;
+    this.hasBouncedRight = false;
+    this.time.delayedCall(300, () => { this.hitCooldown = false; });
+    this.aiArmUp = true;
+    this.time.delayedCall(250, () => { this.aiArmUp = false; });
+  }
+
+  aiAttemptHit() {
+    if (this.hitCooldown) return;
+    this.time.delayedCall(120, () => {
+      const success = Math.random() < this.aiSkill;
+      if (success) {
+        this.aiHit();
+      } else {
+        this.awardPoint('player');
+      }
+      this.time.delayedCall(200, () => { this.hitCooldown = false; });
+    });
+  }
+
+ awardPoint(winner) {
+    if (winner === 'player') {
+      this.playerScore++;
+      this.playerText.setText('Sen: ' + this.playerScore);
+      this.serveBy = 'player';
+    } else {
+      this.aiScore++;
+      this.aiText.setText('Rakip: ' + this.aiScore);
+      this.serveBy = 'ai';
+    }
+    this.time.delayedCall(5, () => { this.startServe(this.serveBy); });
+  }
+
+  startServe(servingSide) {
+    if (servingSide === 'player') {
+      this.ball.setPosition(this.playerX + 50, this.playerY - 30);
+      this.ball.body.setVelocity(Phaser.Math.Between(200, 240), Phaser.Math.Between(50, 90));
+      this.lastHitter = 'player';
+    } else {
+      this.ball.setPosition(this.aiX - 50, this.aiY - 30);
+      this.ball.body.setVelocity(Phaser.Math.Between(-200, -240), Phaser.Math.Between(50, 90));
+      this.lastHitter = 'ai';
+    }
+    this.hasBouncedLeft = false;
+    this.hasBouncedRight = false;
+    this.hitCooldown = false;
+    this.playerArmUp = false;
+    this.aiArmUp = false;
+  }
+
+  isBallOnLeftTable() {
+    return (this.ball.x > this.tableX1 && this.ball.x < this.leftTableX2 && this.ball.y > this.tableY1 && this.ball.y < this.tableY2);
+  }
+  isBallOnRightTable() {
+    return (this.ball.x >= this.rightTableX1 && this.ball.x < this.tableX2 && this.ball.y > this.tableY1 && this.ball.y < this.tableY2);
+  }
+
+  circleIntersects(x1,y1,r1, x2,y2,r2) {
+    const dx = x1 - x2, dy = y1 - y2;
+    return (dx*dx + dy*dy) <= (r1 + r2)*(r1 + r2);
+  }
+
+  drawStickmen() {
+    this.graphics.clear();
+    this.graphics.lineStyle(5, 0x000000);
+
+    this.drawStickman(this.playerX, this.playerY, chosenCharacter, this.playerArmUp);
+    this.drawStickman(this.aiX, this.aiY, 'male', this.aiArmUp);
+  }
+
+  drawStickman(x, y, gender, armUp) {
+    this.graphics.fillStyle(0x000000);
+    this.graphics.fillCircle(x, y - 60, 18);
+
+    if (gender === 'female') {
+      this.graphics.fillStyle(0xff4444);
+      this.graphics.fillCircle(x - 12, y - 70, 7);
+      this.graphics.fillStyle(0xffdd00);
+      this.graphics.fillCircle(x - 12, y - 70, 3);
+    }
+
+    this.graphics.lineStyle(5, 0x000000);
+    this.graphics.lineBetween(x, y - 42, x, y + 30);
+
+    if (x < 450) {
+      if (armUp) this.graphics.lineBetween(x, y - 35, x - 20, y - 50);
+      else this.graphics.lineBetween(x, y - 35, x - 20, y - 20);
+      this.graphics.lineBetween(x, y - 35, x + 10, y);
+    } else {
+      if (armUp) this.graphics.lineBetween(x, y - 35, x + 20, y - 50);
+      else this.graphics.lineBetween(x, y - 35, x + 20, y - 20);
+      this.graphics.lineBetween(x, y - 35, x - 10, y);
+    }
+
+    this.graphics.lineBetween(x, y + 30, x - 15, y + 75);
+    this.graphics.lineBetween(x, y + 30, x + 15, y + 75);
+  }
+}
+
+let config = {
+  type: Phaser.AUTO,
+  width: WIDTH,
+  height: HEIGHT,
+  parent: 'game-container',
+  physics: {
+    default: 'arcade',
+    arcade: { debug: false }
+  },
+  scene: [GameScene]
+};
+
+let game = new Phaser.Game(config);
+</script>
+</body>
+</html>
